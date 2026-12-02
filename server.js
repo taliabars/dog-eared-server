@@ -1,7 +1,14 @@
 
+require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
 const Joi = require("joi");
+const mongoose = require("mongoose");
+const multer = require("multer");
+const path = require("path");
+const fs = require("fs");
+const { randomUUID } = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -10,7 +17,94 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static("public"));
 
-const books = [
+// Create the image upload folder
+const uploadFolder = path.join(__dirname, "public", "uploads");
+
+fs.mkdirSync(uploadFolder, { recursive: true });
+
+// Configure Multer for book cover uploads
+const storage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        cb(null, uploadFolder);
+    },
+    filename: (req, file, cb) => {
+        const extensions = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp"
+        };
+
+        cb(null, randomUUID() + extensions[file.mimetype]);
+    }
+});
+
+const upload = multer({
+    storage: storage,
+    limits: {
+        fileSize: 5 * 1024 * 1024,
+        files: 1
+    },
+    fileFilter: (req, file, cb) => {
+        const allowedTypes = [
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+        ];
+
+        if (allowedTypes.includes(file.mimetype)) {
+            cb(null, true);
+        } else {
+            cb(new Error("Please upload a JPG, PNG, or WEBP image."));
+        }
+    }
+});
+
+// MongoDB book schema
+const mongooseBookSchema = new mongoose.Schema({
+    _id: Number,
+    title: {
+        type: String,
+        required: true
+    },
+    author: {
+        type: String,
+        required: true
+    },
+    genre: {
+        type: String,
+        required: true
+    },
+    rating: {
+        type: Number,
+        required: true,
+        min: 1,
+        max: 5
+    },
+    pages: {
+        type: Number,
+        required: true,
+        min: 1,
+        max: 5000
+    },
+    img_name: {
+        type: String,
+        required: true
+    }
+});
+
+const Book = mongoose.model("Book", mongooseBookSchema);
+
+// Track IDs and initial database setup
+const counterSchema = new mongoose.Schema({
+    _id: String,
+    sequence: Number,
+    initialized: Boolean
+});
+
+const Counter = mongoose.model("Counter", counterSchema);
+
+// Original Dog-Eared books
+const originalBooks = [
     {
         _id: 1,
         title: "The Seven Husbands of Evelyn Hugo",
@@ -121,75 +215,133 @@ const books = [
     }
 ];
 
-// Joi validation for adding and editing books
+// Joi validation
 const bookSchema = Joi.object({
     title: Joi.string().trim().min(2).max(150).required(),
     author: Joi.string().trim().min(2).max(100).required(),
     genre: Joi.string().trim().min(2).max(50).required(),
     rating: Joi.number().integer().min(1).max(5).required(),
-    pages: Joi.number().integer().min(1).max(5000).required(),
-    img_name: Joi.string().trim().allow("").default("")
+    pages: Joi.number().integer().min(1).max(5000).required()
+}).required();
+
+const idSchema = Joi.number().integer().positive().required();
+
+// Remove an uploaded file when a request fails
+function removeUpload(file) {
+    if (file) {
+        fs.unlink(file.path, () => {});
+    }
+}
+
+
+ // GET all books
+app.get("/api/books", async (req, res) => {
+    try {
+        const books = await Book.find().sort({ _id: 1 });
+        res.json(books);
+    } catch (err) {
+        console.error("Database error:", err);
+
+        res.status(500).json({
+            success: false,
+            message: "Unable to retrieve books."
+        });
+    }
 });
 
-// GET all books
-app.get("/api/books", (req, res) => {
-    res.json(books);
-});
 
-// GET one book by ID
-app.get("/api/books/:id", (req, res) => {
-    const book = books.find(
-        (item) => item._id === Number(req.params.id)
-    );
+// GET one book
+app.get("/api/books/:id", async (req, res) => {
+    const { error, value: id } = idSchema.validate(req.params.id);
 
-    if (!book) {
-        return res.status(404).json({
-            error: "Book not found"
+    if (error) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid book ID."
         });
     }
 
-    res.json(book);
+    try {
+        const book = await Book.findById(id);
+
+        if (!book) {
+            return res.status(404).json({
+                success: false,
+                message: "Book not found."
+            });
+        }
+
+        res.json(book);
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            message: "Unable to retrieve book."
+        });
+    }
 });
 
-// POST a new book
-app.post("/api/books", (req, res) => {
+// POST - Add a new book
+app.post("/api/books", upload.single("image"), async (req, res) => {
     const { error, value } = bookSchema.validate(req.body, {
         abortEarly: false
     });
 
     if (error) {
+        removeUpload(req.file);
+
         return res.status(400).json({
             success: false,
             errors: error.details.map((detail) => detail.message)
         });
     }
 
-    const newBook = {
-        _id: Math.max(0, ...books.map((book) => book._id)) + 1,
-        ...value
-    };
+    if (!req.file) {
+        return res.status(400).json({
+            success: false,
+            errors: ["A book cover image is required."]
+        });
+    }
 
-    books.push(newBook);
+    try {
+        const counter = await Counter.findByIdAndUpdate(
+            "books",
+            { $inc: { sequence: 1 } },
+            { new: true }
+        );
 
-    res.status(201).json({
-        success: true,
-        message: "Book added successfully!",
-        book: newBook
-    });
+        const newBook = new Book({
+            _id: counter.sequence,
+            ...value,
+            img_name: `uploads/${req.file.filename}`
+        });
+
+        const savedBook = await newBook.save();
+
+        res.status(201).json({
+            success: true,
+            message: "Book added successfully!",
+            book: savedBook
+        });
+    } catch (err) {
+        removeUpload(req.file);
+
+        res.status(500).json({
+            success: false,
+            message: "Unable to add book."
+        });
+    }
 });
 
 // PUT - Edit an existing book
-app.put("/api/books/:id", (req, res) => {
-    const id = Number(req.params.id);
+app.put("/api/books/:id", upload.single("image"), async (req, res) => {
+    const idResult = idSchema.validate(req.params.id);
 
-    const bookIndex = books.findIndex(
-        (book) => book._id === id
-    );
+    if (idResult.error) {
+        removeUpload(req.file);
 
-    if (bookIndex === -1) {
-        return res.status(404).json({
+        return res.status(400).json({
             success: false,
-            message: "Book not found"
+            message: "Invalid book ID."
         });
     }
 
@@ -198,51 +350,151 @@ app.put("/api/books/:id", (req, res) => {
     });
 
     if (error) {
+        removeUpload(req.file);
+
         return res.status(400).json({
             success: false,
             errors: error.details.map((detail) => detail.message)
         });
     }
 
-    const updatedBook = {
-        _id: id,
-        ...value
-    };
+    try {
+        const book = await Book.findById(idResult.value);
 
-    books[bookIndex] = updatedBook;
+        if (!book) {
+            removeUpload(req.file);
 
-    res.status(200).json({
-        success: true,
-        message: "Book updated successfully!",
-        book: updatedBook
-    });
+            return res.status(404).json({
+                success: false,
+                message: "Book not found."
+            });
+        }
+
+        const updatedData = {
+            ...value,
+            img_name: req.file
+                ? `uploads/${req.file.filename}`
+                : book.img_name
+        };
+
+        const updatedBook = await Book.findByIdAndUpdate(
+            idResult.value,
+            updatedData,
+            {
+                new: true,
+                runValidators: true
+            }
+        );
+
+        if (!updatedBook) {
+            removeUpload(req.file);
+
+            return res.status(404).json({
+                success: false,
+                message: "Book not found."
+            });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: "Book updated successfully!",
+            book: updatedBook
+        });
+    } catch (err) {
+        removeUpload(req.file);
+
+        res.status(500).json({
+            success: false,
+            message: "Unable to update book."
+        });
+    }
 });
 
-// DELETE - Remove an existing book
-app.delete("/api/books/:id", (req, res) => {
-    const id = Number(req.params.id);
+// DELETE - Remove a book
+app.delete("/api/books/:id", async (req, res) => {
+    const { error, value: id } = idSchema.validate(req.params.id);
 
-    const bookIndex = books.findIndex(
-        (book) => book._id === id
-    );
-
-    if (bookIndex === -1) {
-        return res.status(404).json({
+    if (error) {
+        return res.status(400).json({
             success: false,
-            message: "Book not found"
+            message: "Invalid book ID."
         });
     }
 
-    const deletedBook = books.splice(bookIndex, 1)[0];
+    try {
+        const deletedBook = await Book.findByIdAndDelete(id);
 
-    res.status(200).json({
-        success: true,
-        message: "Book deleted successfully!",
-        book: deletedBook
+        if (!deletedBook) {
+            return res.status(404).json({
+                success: false,
+                message: "Book not found."
+            });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: "Book deleted successfully!",
+            book: deletedBook
+        });
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            message: "Unable to delete book."
+        });
+    }
+});
+
+// Handle upload errors
+app.use((err, req, res, next) => {
+    removeUpload(req.file);
+
+    res.status(400).json({
+        success: false,
+        errors: [err.message]
     });
 });
 
-// Start the server
-app.listen(PORT, () => {
-    console.log(`Dog-Eared server running on port ${PORT}`);
-});
+// Connect to MongoDB and initialize original books
+async function startServer() {
+    try {
+        await mongoose.connect(process.env.MONGODB_URI);
+
+        console.log("MongoDB connected successfully!");
+
+        const setup = await Counter.findById("books");
+
+        if (!setup || !setup.initialized) {
+            for (const book of originalBooks) {
+                await Book.updateOne(
+                    { _id: book._id },
+                    { $setOnInsert: book },
+                    { upsert: true }
+                );
+            }
+
+            const highestBook = await Book.findOne().sort({ _id: -1 });
+
+            await Counter.findByIdAndUpdate(
+                "books",
+                {
+                    $max: {
+                        sequence: Math.max(12, highestBook?._id || 0)
+                    },
+                    $set: { initialized: true }
+                },
+                { upsert: true }
+            );
+
+            console.log("Original books initialized in MongoDB!");
+        }
+
+        app.listen(PORT, () => {
+            console.log(`Dog-Eared server running on port ${PORT}`);
+        });
+    } catch (err) {
+        console.error("Could not start server:", err.message);
+        process.exit(1);
+    }
+}
+
+startServer();
